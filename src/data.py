@@ -1,133 +1,75 @@
-"""Part A: Raw data loading, auditing, cleaning, and deterministic splits."""
+"""Part A: Raw order/ticket readers, auditing, and cleaning."""
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
 
-RAW_DIR = Path("data/raw")
-PROCESSED_DIR = Path("data/processed")
-SEED = 2604
+PROCESSED_ORDERS_PATH = Path("data/processed/orders_clean.csv")
 
 
-def load_raw_data(raw_dir: Path = RAW_DIR) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Load raw orders, tickets, and policy text without mutating disk files."""
-    orders = pd.read_csv(raw_dir / "orders.csv")
-    tickets = pd.read_csv(raw_dir / "tickets.csv")
-    policies = (raw_dir / "policies.md").read_text(encoding="utf-8")
-    return orders, tickets, policies
+def read_orders(path: str | Path) -> pd.DataFrame:
+    """Read orders CSV into a DataFrame."""
+    return pd.read_csv(path)
 
 
-def audit_orders(orders: pd.DataFrame) -> dict[str, Any]:
-    """Compute data-quality metrics for docs/data_audit.md."""
-    exact_dups = int(orders.duplicated().sum())
-    dup_order_ids = int(orders["order_id"].duplicated().sum())
-    missing_counts = {k: int(v) for k, v in orders.isna().sum().items() if v > 0}
+def read_tickets(path: str | Path) -> pd.DataFrame:
+    """Read tickets CSV into a DataFrame."""
+    return pd.read_csv(path)
 
-    q1 = orders["order_value_inr"].quantile(0.25)
-    q3 = orders["order_value_inr"].quantile(0.75)
+
+def audit_orders(df: pd.DataFrame) -> dict[str, Any]:
+    """Return shape, dtypes, missing counts, duplicate count, and numeric summary."""
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    describe_df = df[numeric_cols].describe() if numeric_cols else pd.DataFrame()
+    return {
+        "shape": df.shape,
+        "dtypes": df.dtypes.astype(str).to_dict(),
+        "missing_values": df.isna().sum().to_dict(),
+        "duplicate_rows": int(df.duplicated().sum()),
+        "describe": describe_df,
+    }
+
+
+def clean_orders(
+    df: pd.DataFrame,
+    output_path: str | Path | None = PROCESSED_ORDERS_PATH,
+) -> pd.DataFrame:
+    """Deduplicate raw orders, parse dates, impute missing fields, and flag IQR outliers."""
+    cleaned = df.drop_duplicates(keep="first").copy()
+
+    cleaned["order_date"] = pd.to_datetime(cleaned["order_date"], format="%d-%m-%Y")
+
+    # Median resists right-skew and injected extreme order values in INR.
+    rating_median = float(cleaned["restaurant_rating"].median())
+    age_median = float(cleaned["customer_age"].median())
+    cleaned["restaurant_rating"] = cleaned["restaurant_rating"].fillna(rating_median)
+    cleaned["customer_age"] = cleaned["customer_age"].fillna(age_median)
+
+    # Flag IQR outliers on order_value_inr instead of deleting them.
+    q1 = cleaned["order_value_inr"].quantile(0.25)
+    q3 = cleaned["order_value_inr"].quantile(0.75)
     iqr = q3 - q1
     upper_fence = q3 + 1.5 * iqr
-    value_outliers = int((orders["order_value_inr"] > upper_fence).sum())
+    cleaned["is_high_value_order"] = cleaned["order_value_inr"] > upper_fence
 
-    parsed_dates = pd.to_datetime(orders["order_date"], format="%d-%m-%Y", errors="coerce")
-    invalid_dates = int(parsed_dates.isna().sum())
+    cleaned = cleaned.drop_duplicates(subset=["order_id"], keep="first").reset_index(drop=True)
 
-    delay = orders["actual_delivery_min"] - orders["promised_eta_min"]
-    return {
-        "rows_raw": int(len(orders)),
-        "columns": int(orders.shape[1]),
-        "unique_order_ids": int(orders["order_id"].nunique()),
-        "exact_duplicate_rows": exact_dups,
-        "duplicate_order_id_rows": dup_order_ids,
-        "invalid_dates_dd_mm_yyyy": invalid_dates,
-        "date_min": str(parsed_dates.min().date()),
-        "date_max": str(parsed_dates.max().date()),
-        "missing_counts": missing_counts,
-        "order_value_iqr_upper_fence": float(upper_fence),
-        "order_value_outliers_gt_fence": value_outliers,
-        "negative_delay_rows": int((delay < 0).sum()),
-        "refund_rate": float(orders["refund_requested"].mean()),
-    }
+    # Safety fallback in case any future column introduces nulls.
+    if cleaned.isna().any().any():
+        for col in cleaned.columns:
+            if cleaned[col].isna().any():
+                if pd.api.types.is_numeric_dtype(cleaned[col]):
+                    cleaned[col] = cleaned[col].fillna(cleaned[col].median())
+                else:
+                    cleaned[col] = cleaned[col].fillna(cleaned[col].mode().iloc[0])
 
+    if output_path is not None:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cleaned.to_csv(out, index=False)
 
-def clean_orders(orders: pd.DataFrame) -> pd.DataFrame:
-    """Deduplicate exact rows and normalize types; keep outliers for feature flagging."""
-    df = orders.drop_duplicates().copy()
-    df["order_date_parsed"] = pd.to_datetime(df["order_date"], format="%d-%m-%Y")
-    df["order_day_of_year"] = df["order_date_parsed"].dt.dayofyear
-    df["order_dayofweek"] = df["order_date_parsed"].dt.dayofweek
-    return df.reset_index(drop=True)
-
-
-import platform
-import sys
-
-SPLIT_SEED = 42
-TEST_SIZE = 0.20
-
-
-def record_versions() -> dict[str, str]:
-    return {
-        "python": sys.version.split()[0],
-        "platform": platform.platform(),
-        "numpy": np.__version__,
-        "pandas": pd.__version__,
-    }
-
-
-def make_splits(
-    df: pd.DataFrame,
-    test_size: float = TEST_SIZE,
-    seed: int = SPLIT_SEED,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """20% stratified hold-out split on refund_requested (seed=42)."""
-    train_df, test_df = train_test_split(
-        df,
-        test_size=test_size,
-        random_state=seed,
-        stratify=df["refund_requested"],
-    )
-    return train_df.reset_index(drop=True), test_df.reset_index(drop=True)
-
-
-def prepare_and_save(
-    raw_dir: Path = RAW_DIR,
-    processed_dir: Path = PROCESSED_DIR,
-    seed: int = SEED,
-) -> dict[str, Any]:
-    """Run audit, cleaning, splitting, and persist artifacts to data/processed/."""
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    orders, tickets, policies = load_raw_data(raw_dir)
-    audit = audit_orders(orders)
-
-    clean_ord = clean_orders(orders)
-    train, val, test = make_splits(clean_ord, seed=seed)
-
-    clean_ord.to_parquet(processed_dir / "orders_clean.parquet", index=False)
-    train.to_parquet(processed_dir / "orders_train.parquet", index=False)
-    val.to_parquet(processed_dir / "orders_val.parquet", index=False)
-    test.to_parquet(processed_dir / "orders_test.parquet", index=False)
-    tickets.to_csv(processed_dir / "tickets_clean.csv", index=False)
-
-    summary = {
-        "audit": audit,
-        "policy_chars": len(policies),
-        "splits": {
-            "train": int(len(train)),
-            "val": int(len(val)),
-            "test": int(len(test)),
-        },
-    }
-    (processed_dir / "data_audit.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return summary
-
-
-if __name__ == "__main__":
-    result = prepare_and_save()
-    print(json.dumps(result, indent=2))
+    return cleaned
