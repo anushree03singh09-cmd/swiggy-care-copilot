@@ -65,31 +65,35 @@ def clean_orders(orders: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+import platform
+import sys
+
+SPLIT_SEED = 42
+TEST_SIZE = 0.20
+
+
+def record_versions() -> dict[str, str]:
+    return {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
+    }
+
+
 def make_splits(
     df: pd.DataFrame,
-    test_size: float = 0.15,
-    val_size: float = 0.15,
-    seed: int = SEED,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Stratified train / validation / test split on refund_requested."""
-    train_val, test = train_test_split(
+    test_size: float = TEST_SIZE,
+    seed: int = SPLIT_SEED,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """20% stratified hold-out split on refund_requested (seed=42)."""
+    train_df, test_df = train_test_split(
         df,
         test_size=test_size,
         random_state=seed,
         stratify=df["refund_requested"],
     )
-    rel_val = val_size / (1.0 - test_size)
-    train, val = train_test_split(
-        train_val,
-        test_size=rel_val,
-        random_state=seed,
-        stratify=train_val["refund_requested"],
-    )
-    return (
-        train.reset_index(drop=True),
-        val.reset_index(drop=True),
-        test.reset_index(drop=True),
-    )
+    return train_df.reset_index(drop=True), test_df.reset_index(drop=True)
 
 
 def prepare_and_save(
