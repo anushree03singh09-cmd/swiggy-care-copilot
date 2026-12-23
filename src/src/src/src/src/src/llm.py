@@ -9,13 +9,15 @@ from typing import Any
 from src.rag import load_section_store, retrieve
 
 SYSTEM_PROMPT_PATH = Path("prompts/system_prompt.md")
-MIN_SCORE: float = 0.42  # Calibrate from your Part D evaluation & hallucination run.
+MIN_SCORE: float = 0.42
 
 _TAG_RE = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 
 
 def _load_static_sections() -> dict[str, str]:
-    text = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8") if SYSTEM_PROMPT_PATH.exists() else ""
+    if not SYSTEM_PROMPT_PATH.exists():
+        return {}
+    text = SYSTEM_PROMPT_PATH.read_text(encoding="utf-8")
     sections: dict[str, str] = {}
     current_key: str | None = None
     buf: list[str] = []
@@ -36,9 +38,7 @@ def _load_static_sections() -> dict[str, str]:
 def _format_chunk(chunk: dict[str, Any] | str) -> str:
     if isinstance(chunk, str):
         stripped = chunk.strip()
-        if stripped.startswith("["):
-            return stripped
-        return f"[P00] {stripped}"
+        return stripped if stripped.startswith("[") else f"[P00] {stripped}"
     tag = chunk.get("source_tag") or chunk.get("policy_id") or chunk.get("chunk_id") or "P00"
     tag = str(tag).strip("[]")
     body = " ".join(str(chunk.get("text", "")).split())
@@ -55,28 +55,26 @@ def build_prompt(
     sec = _load_static_sections()
     goal = sec.get(
         "Goal",
-        "Answer Swiggy Care policy questions strictly from retrieved context without inventing rules.",
+        "Answer Swiggy Care policy questions accurately and concisely using only the provided context chunks.",
     )
     constraint = sec.get(
         "Constraint",
-        "Answer only from the context, cite the policy ID, say so plainly when missing, and stay under 80 words.",
+        "Answer only from the Context. Cite the applicable policy ID (or [MEMORY]). When the context does not contain the answer, say so plainly as \"No policy found for this question.\" Keep the answer under 80 words.",
     )
     fmt = sec.get(
         "Format",
-        "Concise grounded sentence ending with [POLICY_ID] or [MEMORY], or 'No policy found for this question.'.",
+        "One concise factual statement grounded in the first context chunk, ending with its source tag in square brackets, or exactly: No policy found for this question.",
     )
     example = sec.get(
         "Example",
-        "1) Grounded: Wallet refunds are instant once approved. [P02]\n"
-        "2) Refusal: No policy found for this question.",
+        "- Grounded answer: Wallet refunds are instant once approved. [P02]\n- Refusal example: No policy found for this question.",
     )
 
     is_sufficient = bool(chunks) if sufficient is None else sufficient
     if not is_sufficient or not chunks:
         context_block = "INSUFFICIENT"
     else:
-        formatted = [_format_chunk(c) for c in chunks]
-        context_block = "\n".join(f"- {item}" for item in formatted)
+        context_block = "\n".join(f"- {_format_chunk(c)}" for c in chunks)
 
     history_block = ""
     if history:
@@ -112,7 +110,6 @@ def mock_llm(prompt: str) -> str:
     tm = _TAG_RE.match(first_line)
     tag = tm.group(1).strip() if tm else "P00"
     body = tm.group(2).strip() if tm else first_line
-    # Strip markdown heading if present and trim to ~65 words to satisfy <80-word cap.
     body = re.sub(r"^P\d+\s*-\s*[^\n]+\s*", "", body).strip()
     words = body.split()
     if len(words) > 65:
